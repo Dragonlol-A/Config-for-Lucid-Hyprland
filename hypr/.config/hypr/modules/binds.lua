@@ -99,31 +99,54 @@ local function close_over_sheet(close)
 end
 
 local function bind_one(entry, n, key)
-    local keys = fill(entry.keys, n, key)
-    if type(keys) ~= "string" or keys == "" then error("no keys", 0) end
+    local keys = n and fill(entry.keys, n, key) or entry.keys
+    if not keys or keys == "" then return end
 
     local action
     if entry.type == "lua" then
-        action = compile(fill(entry.lua or "", n, key), entry.id or keys)
+        local src = n and fill(entry.lua or "", n, key) or (entry.lua or "")
+        action = compile(src, entry.id or keys)
     else
-        local cmd = fill(entry.cmd, n, key)
-        if type(cmd) ~= "string" or cmd == "" then error("no command", 0) end
+        local cmd = n and fill(entry.cmd, n, key) or entry.cmd
+        if not cmd or cmd == "" then return end
         action = hl.dsp.exec_cmd(cmd)
     end
 
     if entry.id == "close" then action = close_over_sheet(action) end
-    local opts = {}
-    if type(entry.opts) == "table" then
-        for k, v in pairs(entry.opts) do opts[k] = v end
-    end
-    -- carried into `hyprctl binds` too
-    local desc = fill(entry.desc, n, key)
-    if type(desc) == "string" and desc ~= "" and opts.description == nil then
+    local opts = entry.opts or {}
+    local desc = n and fill(entry.desc, n, key) or entry.desc
+    if desc and desc ~= "" and opts.description == nil then
         opts.description = desc
     end
 
     hl.bind(keys, action, opts)
 end
+
+local status = { file = BINDS_FILE, source = "file", error = "", total = 0, applied = 0, failed = {}, time = os.time() }
+
+local function apply(entry)
+    if type(entry) ~= "table" or entry.enabled == false then return end
+    if entry.each == "workspace" then
+        for i = 1, 10 do
+            status.total = status.total + 1
+            local ok, err = pcall(bind_one, entry, i, "code:" .. (9 + i))
+            if ok then
+                status.applied = status.applied + 1
+            else
+                status.failed[#status.failed + 1] = { id = entry.id or "", keys = entry.keys or "", error = tostring(err) }
+            end
+        end
+    else
+        status.total = status.total + 1
+        local ok, err = pcall(bind_one, entry, nil, nil)
+        if ok then
+            status.applied = status.applied + 1
+        else
+            status.failed[#status.failed + 1] = { id = entry.id or "", keys = entry.keys or "", error = tostring(err) }
+        end
+    end
+end
+
 
 local status = { file = BINDS_FILE, source = "file", error = "", total = 0, applied = 0, failed = {}, time = os.time() }
 
@@ -149,19 +172,25 @@ local function apply(entry)
     end
 end
 
+
+local CACHE_FILE  = (os.getenv("XDG_RUNTIME_DIR") or "/tmp") .. "/lucid-keybinds-cache.lua"
+local SYNC_SCRIPT = HOME .. "/.config/hypr/scripts/sync-keybinds.py"
+
 local function read_list()
-    if not json_ok then return nil, "modules/json.lua did not load (" .. tostring(json) .. ")" end
-    local f, open_err = io.open(BINDS_FILE, "r")
-    if not f then return nil, "cannot read " .. BINDS_FILE .. " (" .. tostring(open_err) .. ")" end
-    local text = f:read("a")
-    f:close()
-    local ok, data = pcall(json.decode, text)
-    if not ok then return nil, "keybinds.json does not parse: " .. tostring(data) end
-    if type(data) ~= "table" or type(data.binds) ~= "table" then
-        return nil, "keybinds.json has no \"binds\" list"
+    local f = io.open(CACHE_FILE, "r")
+    if f then
+        f:close()
+    else
+        os.execute(string.format("python3 %q %q %q", SYNC_SCRIPT, BINDS_FILE, CACHE_FILE))
     end
-    return data.binds
+    local ok, binds = pcall(dofile, CACHE_FILE)
+    if not ok or type(binds) ~= "table" then
+        return nil, "failed to load cached keybinds (" .. tostring(binds) .. ")"
+    end
+    return binds
 end
+
+
 
 -- enough to get around, reach Settings and fix the file
 local EMERGENCY = {

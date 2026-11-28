@@ -30,8 +30,6 @@ require("modules.gestures")
 
 --trackpad----
 
-os.execute("hyprctl keyword input:touchpad:tap-to-click true")
-os.execute("hyprctl keyword input:touchpad:clickfinger_behavior true")
 
 ---------------------
 ---- KEYBINDINGS ----

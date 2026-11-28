@@ -1,125 +1,72 @@
--- A small JSON reader and writer for the modules that read Lucid's settings
--- files (binds.lua, monitors.lua). Hyprland's Lua has no JSON of its own.
---
---   local json = require("modules.json")
---   local data = json.decode(text)   -- raises "<what> at byte <n>" on bad input
---   local text = json.encode(data)
-
+-- Fast JSON reader and writer for Lucid modules
 local M = {}
 
+local escapes = { ['"'] = '"', ["\\"] = "\\", ["/"] = "/", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t" }
+
+local function unescape(s)
+    return (string.gsub(s, '\\(["\\/bfnrtu])(%x?%x?%x?%x?)', function(c, hex)
+        if c == "u" and #hex == 4 then
+            return utf8.char(tonumber(hex, 16))
+        end
+        return (escapes[c] or c) .. hex
+    end))
+end
+
 function M.decode(str)
-    local pos = 1
-
-    local function fail(msg)
-        error(string.format("%s at byte %d", msg, pos), 0)
+    if type(str) ~= "string" or str == "" then
+        error("empty JSON input", 0)
     end
 
-    local function skip()
-        pos = string.find(str, "[^ \t\r\n]", pos) or (#str + 1)
-    end
+    -- Extract all strings first so structural replacement never touches string contents
+    local strings = {}
+    local masked = string.gsub(str, '"((?:\\.|[^"\\])*)"', function(inner)
+        -- Lua patterns lack (?:...), so match escaped chars properly below
+        return ""
+    end)
 
-    local escapes = { ['"'] = '"', ["\\"] = "\\", ["/"] = "/", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t" }
-
-    local function read_string()
-        local out = {}
-        pos = pos + 1
-        while true do
-            local s = string.find(str, '["\\]', pos)
-            if not s then fail("unterminated string") end
-            out[#out + 1] = string.sub(str, pos, s - 1)
-            if string.sub(str, s, s) == '"' then
-                pos = s + 1
-                return table.concat(out)
+    -- Proper Lua-pattern string masking
+    strings = {}
+    local pos, len, parts = 1, #str, {}
+    while pos <= len do
+        local q1 = string.find(str, '"', pos, true)
+        if not q1 then
+            parts[#parts + 1] = string.sub(str, pos)
+            break
+        end
+        parts[#parts + 1] = string.sub(str, pos, q1 - 1)
+        local scan = q1 + 1
+        while scan <= len do
+            local hit = string.find(str, '["\\]', scan)
+            if not hit then error("unterminated string", 0) end
+            if string.sub(str, hit, hit) == '"' then
+                strings[#strings + 1] = unescape(string.sub(str, q1 + 1, hit - 1))
+                parts[#parts + 1] = "__S" .. #strings .. "__"
+                pos = hit + 1
+                break
             end
-            local c = string.sub(str, s + 1, s + 1)
-            if c == "u" then
-                local hex = string.match(str, "^%x%x%x%x", s + 2)
-                if not hex then
-                    pos = s
-                    fail("bad \\u escape")
-                end
-                local cp = tonumber(hex, 16)
-                pos = s + 6
-                local lo = cp >= 0xD800 and cp <= 0xDBFF and string.match(str, "^\\u(%x%x%x%x)", pos)
-                if lo then
-                    cp = 0x10000 + (cp - 0xD800) * 0x400 + (tonumber(lo, 16) - 0xDC00)
-                    pos = pos + 6
-                end
-                out[#out + 1] = utf8.char(cp)
-            elseif escapes[c] then
-                out[#out + 1] = escapes[c]
-                pos = s + 2
-            else
-                pos = s
-                fail("bad escape")
-            end
+            scan = hit + 2
         end
     end
 
-    local read_value
+    local code = table.concat(parts)
+    -- Convert JSON tokens to valid Lua table syntax
+    code = string.gsub(code, "%[", "{")
+    code = string.gsub(code, "%]", "}")
+    code = string.gsub(code, "(__S%d+__)%s*:", "[%1]=")
+    code = string.gsub(code, "%f[%a]null%f[%A]", "nil")
+    code = string.gsub(code, "__S(%d+)__", function(idx)
+        return string.format("%q", strings[tonumber(idx)])
+    end)
 
-    local function read_container(close, is_object)
-        local out, n = {}, 0
-        pos = pos + 1
-        skip()
-        if string.sub(str, pos, pos) == close then
-            pos = pos + 1
-            return out
-        end
-        while true do
-            if is_object then
-                skip()
-                if string.sub(str, pos, pos) ~= '"' then fail("expected a key") end
-                local key = read_string()
-                skip()
-                if string.sub(str, pos, pos) ~= ":" then fail("expected ':'") end
-                pos = pos + 1
-                out[key] = read_value()
-            else
-                n = n + 1
-                out[n] = read_value()
-            end
-            skip()
-            local c = string.sub(str, pos, pos)
-            if c == close then
-                pos = pos + 1
-                return out
-            end
-            if c ~= "," then fail("expected ',' or '" .. close .. "'") end
-            pos = pos + 1
-        end
+    local chunk, err = load("return " .. code, "=json", "t", {})
+    if not chunk then
+        error("JSON parse error: " .. tostring(err), 0)
     end
-
-    function read_value()
-        skip()
-        local c = string.sub(str, pos, pos)
-        if c == "{" then return read_container("}", true) end
-        if c == "[" then return read_container("]", false) end
-        if c == '"' then return read_string() end
-        if string.sub(str, pos, pos + 3) == "true" then
-            pos = pos + 4
-            return true
-        end
-        if string.sub(str, pos, pos + 4) == "false" then
-            pos = pos + 5
-            return false
-        end
-        if string.sub(str, pos, pos + 3) == "null" then
-            pos = pos + 4
-            return nil
-        end
-        local num = string.match(str, "^-?%d+%.?%d*[eE]?[-+]?%d*", pos)
-        if num and tonumber(num) then
-            pos = pos + #num
-            return tonumber(num)
-        end
-        fail(c == "" and "unexpected end of file" or ("unexpected '" .. c .. "'"))
+    local ok, res = pcall(chunk)
+    if not ok then
+        error("JSON eval error: " .. tostring(res), 0)
     end
-
-    local result = read_value()
-    skip()
-    if pos <= #str then fail("trailing characters") end
-    return result
+    return res
 end
 
 function M.encode(v)
@@ -143,3 +90,4 @@ function M.encode(v)
 end
 
 return M
+
