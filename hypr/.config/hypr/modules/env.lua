@@ -16,4 +16,4 @@ hl.env("HYPRCURSOR_SIZE", "24")
 hl.env("QS_ICON_THEME", "Adwaita")
 
 ----set default GC for desktop at launch----
-hl.env("AQ_DRM_DEVICES", "/dev/dri/by-path/pci-0000:05:00.0-card:/dev/dri/by-path/pci-0000:01:00.0-card")
+hl.env("AQ_DRM_DEVICES", "/dev/dri/card0:/dev/dri/card1")
